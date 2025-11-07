@@ -5,9 +5,34 @@
 //  Created by Greg Neagle on 8/5/24.
 //
 
+import Darwin
 import Foundation
 
 private let display = DisplayAndLog.main
+
+/// Tracks elapsed time using mach_absolute_time so system sleep doesn't affect deadlines.
+private struct MonotonicDeadline {
+    private let startTick: UInt64
+    private let timeoutNanoseconds: Double
+    private let timebase: mach_timebase_info_data_t
+
+    init?(seconds timeout: Int) {
+        guard timeout > 0 else { return nil }
+        startTick = mach_absolute_time()
+        timeoutNanoseconds = Double(timeout) * 1_000_000_000.0
+        var info = mach_timebase_info_data_t()
+        mach_timebase_info(&info)
+        timebase = info
+    }
+
+    func isExpired() -> Bool {
+        let elapsedTicks = mach_absolute_time() - startTick
+        let elapsedNanoseconds = Double(elapsedTicks) * Double(timebase.numer) / Double(timebase.denom)
+        return elapsedNanoseconds >= timeoutNanoseconds
+    }
+}
+
+private let timeoutCheckIntervalNanoseconds: UInt64 = 10_000_000 // 10 ms poll interval
 
 /// Writes string data to path.
 /// Returns success or failure as a boolean.
@@ -210,6 +235,30 @@ func verifyExecutable(_ path: String) throws {
     }
 }
 
+private func runScriptWithMonotonicTimeout(_ scriptPath: String, arguments: [String], timeout: Int) async throws -> CLIResults {
+    guard let deadline = MonotonicDeadline(seconds: timeout) else {
+        return await runCliAsync(scriptPath, arguments: arguments)
+    }
+
+    let runner = AsyncProcessRunner(scriptPath, arguments: arguments)
+    async let runnerTask = runner.run()
+
+    while runner.status.phase != .ended {
+        if deadline.isExpired() {
+            runner.cancel()
+            await runnerTask
+            runner.results.failureDetail.append("ERROR: \(scriptPath) timed out after \(timeout) seconds")
+            runner.results.exitcode = Int.max
+            runner.results.timedOut = true
+            throw ProcessError.timeout
+        }
+        try await Task.sleep(nanoseconds: timeoutCheckIntervalNanoseconds)
+    }
+
+    await runnerTask
+    return runner.results
+}
+
 /// Run a script (e.g. preflight/postflight) and return a result.
 func runExternalScript(_ scriptPath: String, arguments: [String] = [], allowInsecure: Bool = false, timeout: Int = 60) async throws -> CLIResults {
     if !pathExists(scriptPath) {
@@ -233,5 +282,9 @@ func runExternalScript(_ scriptPath: String, arguments: [String] = [], allowInse
             description: "Skipping execution: \(detail)")
     }
 
-    return try await runCliAsync(scriptPath, arguments: arguments, timeout: timeout)
+    if timeout > 0 {
+        return try await runScriptWithMonotonicTimeout(scriptPath, arguments: arguments, timeout: timeout)
+    } else {
+        return await runCliAsync(scriptPath, arguments: arguments)
+    }
 }
